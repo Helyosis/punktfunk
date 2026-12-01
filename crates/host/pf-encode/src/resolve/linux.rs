@@ -902,10 +902,13 @@ fn narrow_to_openable(
                 av1: built,
             }
         }
+        // The AmdIntel arm's native VAAPI open has no AV1 path at all — only the
+        // Vulkan arm can say yes. A probe that never answered must not promise AV1
+        // an AV1-preferring client would then die on at open.
         _ => CodecSupport {
             h264: true,
             h265: true,
-            av1: true,
+            av1: features.vulkan_encode,
         },
     };
     let caps = probed
@@ -990,11 +993,14 @@ mod tests {
         // openh264 is H.264 whatever a GPU probe says.
         let sw = narrow_to_openable(Software, Some(caps(true, true, true)), built);
         assert_eq!((sw.h264, sw.h265, sw.av1), (true, false, false));
-        // An unusable probe fails open to the superset, still narrowed.
+        // An unusable probe fails open to the superset, still narrowed — but never
+        // to AV1: the native open cannot encode it, only a built Vulkan arm can.
         let unprobed = narrow_to_openable(AmdIntel, None, built);
-        assert!(unprobed.h264 && unprobed.h265 && unprobed.av1);
+        assert!(unprobed.h264 && unprobed.h265);
+        assert_eq!(unprobed.av1, cfg!(feature = "vulkan-encode"));
         let empty = narrow_to_openable(AmdIntel, Some(caps(false, false, false)), built);
-        assert!(empty.h264 && empty.h265 && empty.av1);
+        assert!(empty.h264 && empty.h265);
+        assert_eq!(empty.av1, cfg!(feature = "vulkan-encode"));
     }
 
     #[test]
