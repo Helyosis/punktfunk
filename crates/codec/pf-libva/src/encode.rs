@@ -1326,7 +1326,11 @@ impl Encoder {
                 // driver just filled, valid until `vaUnmapBuffer`.
                 let bytes =
                     unsafe { std::slice::from_raw_parts(s.buf.cast::<u8>(), s.size as usize) };
-                out.extend_from_slice(bytes);
+                // iHD pads coded slices with raw trailing zero bytes it never
+                // escapes, so a parser sees `00 00 00` inside the NAL. Zeros
+                // after the slice's stop bit carry no data; drop them.
+                let end = bytes.iter().rposition(|&b| b != 0).map_or(0, |p| p + 1);
+                out.extend_from_slice(&bytes[..end]);
                 seg = s.next.cast::<vah::VaCodedBufferSegment>();
             }
             if out.is_empty() {
