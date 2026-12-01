@@ -267,9 +267,12 @@ impl SessionParams {
         let mut seq = VaEncSequenceParameterBufferH264 {
             seq_parameter_set_id: sps.seq_parameter_set_id,
             level_idc: sps.level_idc as u8,
-            // Infinite GOP: IDRs come from `request_keyframe`, never from a period.
-            intra_period: 0,
-            intra_idr_period: 0,
+            // Not 0: iHD's AVC DDI takes `GopPicSize = intra_period || intra_idr_period`,
+            // and VDEnc's HuC rate control with an empty GOP codes every P picture as
+            // corrupt full-intra. Picture types stay ours — the driver never inserts
+            // an IDR of its own: IDRs come from `request_keyframe`. As the HEVC path.
+            intra_period: u32::from(u16::MAX),
+            intra_idr_period: u32::from(u16::MAX),
             ip_period: 1,
             bits_per_second: self.bitrate_bps,
             max_num_ref_frames: u32::from(sps.max_num_ref_frames),
