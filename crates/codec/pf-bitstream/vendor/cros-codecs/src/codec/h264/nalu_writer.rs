@@ -10,7 +10,11 @@ use crate::bitstream_utils::BitWriterError;
 /// Internal wrapper over [`std::io::Write`] for possible emulation prevention
 struct EmulationPrevention<W: Write> {
     out: W,
-    prev_bytes: [Option<u8>; 2],
+    /// Zero bytes held back until the byte after them is known, so an escape
+    /// can be inserted in front of that byte instead of behind the zeros.
+    pending: [u8; 2],
+    /// How many of `pending` are held (0–2); only zeros are ever held.
+    pending_len: usize,
 
     /// Emulation prevention enabled.
     ep_enabled: bool,
@@ -20,26 +24,45 @@ impl<W: Write> EmulationPrevention<W> {
     fn new(writer: W, ep_enabled: bool) -> Self {
         Self {
             out: writer,
-            prev_bytes: [None; 2],
+            pending: [0; 2],
+            pending_len: 0,
             ep_enabled,
         }
     }
 
     fn write_byte(&mut self, curr_byte: u8) -> std::io::Result<()> {
-        if self.prev_bytes[1] == Some(0x00) && self.prev_bytes[0] == Some(0x00) && curr_byte <= 0x03
-        {
-            self.out.write_all(&[0x00, 0x00, 0x03, curr_byte])?;
-            self.prev_bytes = [None; 2];
-        } else {
-            if let Some(byte) = self.prev_bytes[1] {
-                self.out.write_all(&[byte])?;
+        if self.pending_len == 2 {
+            if self.ep_enabled && curr_byte <= 0x03 {
+                self.out.write_all(&[0x00, 0x00, 0x03])?;
+                if curr_byte == 0 {
+                    // The escape broke the run; this zero stays held so the
+                    // byte after it can still trigger the next escape.
+                    self.pending[0] = 0;
+                    self.pending_len = 1;
+                    return Ok(());
+                }
+                self.pending_len = 0;
+                self.out.write_all(&[curr_byte])?;
+                return Ok(());
             }
-
-            self.prev_bytes[1] = self.prev_bytes[0];
-            self.prev_bytes[0] = Some(curr_byte);
+            self.out.write_all(&[self.pending[0], self.pending[1], curr_byte])?;
+            self.pending_len = 0;
+            if curr_byte == 0 {
+                self.pending[0] = 0;
+                self.pending_len = 1;
+            }
+            return Ok(());
         }
-
-        Ok(())
+        if curr_byte == 0 {
+            self.pending[self.pending_len] = 0;
+            self.pending_len += 1;
+            return Ok(());
+        }
+        if self.pending_len > 0 {
+            self.out.write_all(&self.pending[..self.pending_len])?;
+            self.pending_len = 0;
+        }
+        self.out.write_all(&[curr_byte])
     }
 
     /// Writes a H.264 NALU header.
@@ -56,7 +79,7 @@ impl<W: Write> EmulationPrevention<W> {
     }
 
     fn has_data_pending(&self) -> bool {
-        self.prev_bytes[0].is_some() || self.prev_bytes[1].is_some()
+        self.pending_len > 0
     }
 }
 
@@ -75,23 +98,12 @@ impl<W: Write> Write for EmulationPrevention<W> {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        if let Some(byte) = self.prev_bytes[1].take() {
-            self.out.write_all(&[byte])?;
-        }
-
-        if let Some(byte) = self.prev_bytes[0].take() {
-            self.out.write_all(&[byte])?;
+        if self.pending_len > 0 {
+            self.out.write_all(&self.pending[..self.pending_len])?;
+            self.pending_len = 0;
         }
 
         self.out.flush()
-    }
-}
-
-impl<W: Write> Drop for EmulationPrevention<W> {
-    fn drop(&mut self) {
-        if let Err(e) = self.flush() {
-            log::error!("Unable to flush pending bytes {e:?}");
-        }
     }
 }
 
@@ -307,5 +319,22 @@ mod tests {
         test(&[0x00, 0x00, 0x00, 0x01], &[0x00, 0x00, 0x03, 0x00, 0x01]);
         test(&[0x00, 0x00, 0x00, 0x02], &[0x00, 0x00, 0x03, 0x00, 0x02]);
         test(&[0x00, 0x00, 0x00, 0x03], &[0x00, 0x00, 0x03, 0x00, 0x03]);
+
+        // Long zero runs must never leave three zeros in a row in the output.
+        test(&[0x00; 5], &[0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00]);
+        test(&[0x00; 6], &[0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00]);
+        test(
+            &[0x00; 7],
+            &[0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00],
+        );
+        test(
+            &[0x00, 0x00, 0x03, 0x00, 0x00, 0x00],
+            &[0x00, 0x00, 0x03, 0x03, 0x00, 0x00, 0x03, 0x00],
+        );
+        test(
+            &[0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34],
+            &[0x12, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x34],
+        );
     }
 }
+
